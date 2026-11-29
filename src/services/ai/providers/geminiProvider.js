@@ -29,24 +29,26 @@ class GeminiProvider {
    */
   async executeMapping(systemPrompt, userPrompt) {
     const startTime = Date.now();
-    
+
     try {
-      const url = `https://generativelanguage.googleapis.com/v1beta/models/${this.config.model}:generateContent?key=${this.apiKey}`;
+      // API key ab URL mein nahi, 'x-goog-api-key' header mein jaati hai.
+      const url = `https://generativelanguage.googleapis.com/v1beta/models/${this.config.model}:generateContent`;
       const response = await fetch(url, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
+          'x-goog-api-key': this.apiKey,
         },
         body: JSON.stringify({
           contents: [
             {
-              parts: [{ text: systemPrompt + '\n\n' + userPrompt }]
-            }
+              parts: [{ text: systemPrompt + '\n\n' + userPrompt }],
+            },
           ],
           generationConfig: {
             temperature: this.config.temperature,
             maxOutputTokens: this.config.maxTokens,
-          }
+          },
         }),
       });
 
@@ -59,7 +61,13 @@ class GeminiProvider {
       const durationMs = Date.now() - startTime;
       logger.info('Gemini API request completed', { duration_ms: durationMs });
 
-      if (!data.candidates || !data.candidates[0] || !data.candidates[0].content || !data.candidates[0].content.parts || !data.candidates[0].content.parts[0].text) {
+      if (
+        !data.candidates ||
+        !data.candidates[0] ||
+        !data.candidates[0].content ||
+        !data.candidates[0].content.parts ||
+        !data.candidates[0].content.parts[0].text
+      ) {
         throw new Error('Malformed response structure from Gemini API');
       }
 
