@@ -22,8 +22,8 @@ const PROVIDERS = Object.freeze({
   }),
 
   GEMINI: Object.freeze({
-    model: 'gemini-2.5-flash',
-    maxTokens: 4096,
+    model: 'gemini-3.8-flash',
+    maxTokens: 8192,
     temperature: 0,
     topP: 0.1,
   }),
