@@ -1,6 +1,8 @@
 /**
  * @module services/ai/providers/geminiProvider
  * @description Google Gemini API provider implementation.
+ * Busy/rate-limit errors (429, 500, 503, 504) par ek baar same model dobara
+ * try hota hai, phir config.fallbackModels mein diye models try hote hain.
  */
 
 'use strict';
@@ -8,15 +10,64 @@
 const logger = require('../../../utils/logger');
 const { AIProviderError } = require('../../../errors');
 
+const RETRYABLE_STATUS = new Set([429, 500, 503, 504]);
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
 class GeminiProvider {
   /**
    * @param {string} apiKey - Gemini API key.
-   * @param {Object} config - Provider configuration (model, maxTokens, temperature).
+   * @param {Object} config - Provider configuration (model, fallbackModels, maxTokens, temperature).
    */
   constructor(apiKey, config) {
     if (!apiKey) throw new Error('Gemini API key is required');
     this.apiKey = apiKey;
     this.config = config;
+  }
+
+  /**
+   * Ek specific model par single request bhejta hai.
+   * Retry ke laayak error par err.retryable = true set hota hai.
+   *
+   * @param {string} model
+   * @param {string} systemPrompt
+   * @param {string} userPrompt
+   * @returns {Promise<string>}
+   */
+  async _callModel(model, systemPrompt, userPrompt) {
+    const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`;
+    const response = await fetch(url, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-goog-api-key': this.apiKey,
+      },
+      body: JSON.stringify({
+        contents: [
+          {
+            parts: [{ text: systemPrompt + '\n\n' + userPrompt }],
+          },
+        ],
+        generationConfig: {
+          temperature: this.config.temperature,
+          maxOutputTokens: this.config.maxTokens,
+        },
+      }),
+    });
+
+    const data = await response.json().catch(() => ({}));
+
+    if (!response.ok) {
+      const err = new Error(data.error?.message || `Unknown API Error (HTTP ${response.status})`);
+      err.status = response.status;
+      err.retryable = RETRYABLE_STATUS.has(response.status);
+      throw err;
+    }
+
+    const text = data.candidates?.[0]?.content?.parts?.[0]?.text;
+    if (!text) {
+      throw new Error('Malformed response structure from Gemini API');
+    }
+    return text;
   }
 
   /**
@@ -30,53 +81,42 @@ class GeminiProvider {
   async executeMapping(systemPrompt, userPrompt) {
     const startTime = Date.now();
 
-    try {
-      // API key ab URL mein nahi, 'x-goog-api-key' header mein jaati hai.
-      const url = `https://generativelanguage.googleapis.com/v1beta/models/${this.config.model}:generateContent`;
-      const response = await fetch(url, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'x-goog-api-key': this.apiKey,
-        },
-        body: JSON.stringify({
-          contents: [
-            {
-              parts: [{ text: systemPrompt + '\n\n' + userPrompt }],
-            },
-          ],
-          generationConfig: {
-            temperature: this.config.temperature,
-            maxOutputTokens: this.config.maxTokens,
-          },
-        }),
-      });
+    // Order: primary -> primary (retry) -> fallback models
+    const models = [
+      this.config.model,
+      this.config.model,
+      ...(this.config.fallbackModels || []),
+    ];
 
-      const data = await response.json();
+    let lastError;
 
-      if (!response.ok) {
-        throw new Error(data.error?.message || 'Unknown API Error');
+    for (let i = 0; i < models.length; i++) {
+      const model = models[i];
+      try {
+        const text = await this._callModel(model, systemPrompt, userPrompt);
+        logger.info('Gemini API request completed', {
+          model,
+          duration_ms: Date.now() - startTime,
+        });
+        return text;
+      } catch (err) {
+        lastError = err;
+        logger.warn('Gemini API attempt failed', {
+          model,
+          status: err.status,
+          error: err.message,
+        });
+
+        if (!err.retryable || i === models.length - 1) break;
+        await sleep(i === 0 ? 2000 : 500);
       }
-
-      const durationMs = Date.now() - startTime;
-      logger.info('Gemini API request completed', { duration_ms: durationMs });
-
-      if (
-        !data.candidates ||
-        !data.candidates[0] ||
-        !data.candidates[0].content ||
-        !data.candidates[0].content.parts ||
-        !data.candidates[0].content.parts[0].text
-      ) {
-        throw new Error('Malformed response structure from Gemini API');
-      }
-
-      return data.candidates[0].content.parts[0].text;
-    } catch (err) {
-      const durationMs = Date.now() - startTime;
-      logger.error('Gemini API request failed', { duration_ms: durationMs, error: err.message });
-      throw new AIProviderError(`Gemini Provider Error: ${err.message}`);
     }
+
+    logger.error('Gemini API request failed', {
+      duration_ms: Date.now() - startTime,
+      error: lastError.message,
+    });
+    throw new AIProviderError(`Gemini Provider Error: ${lastError.message}`);
   }
 }
 
